@@ -24,6 +24,7 @@ export const ImportJsonModal: React.FC<ImportJsonModalProps> = ({
   const [fileName, setFileName] = useState<string | null>(null);
   const [parseResult, setParseResult] = useState<ParsedJSONResult | null>(null);
   const [isImporting, setIsImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState<{ current: number; total: number; text: string } | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [overrideSubject, setOverrideSubject] = useState<boolean>(!!currentSubject);
@@ -107,17 +108,22 @@ export const ImportJsonModal: React.FC<ImportJsonModalProps> = ({
     if (!parseResult || !parseResult.isValid) return;
 
     setIsImporting(true);
+    setImportProgress({ current: 0, total: 100, text: 'Menyiapkan data impor...' });
     setErrorMsg(null);
 
     try {
       const targetSub = (overrideSubject && currentSubject) ? currentSubject : undefined;
-      const res = await importParsedJSONToDatabase(parseResult, targetSub);
+      const res = await importParsedJSONToDatabase(parseResult, targetSub, (current, total, text) => {
+        setImportProgress({ current, total, text: text || `Mengimpor ${current} / ${total} data...` });
+      });
       setIsImporting(false);
+      setImportProgress(null);
       onSuccess(res.message);
       handleReset();
       onClose();
     } catch (err: any) {
       setIsImporting(false);
+      setImportProgress(null);
       setErrorMsg(err.message || 'Terjadi kesalahan saat mengimpor data ke database.');
     }
   };
@@ -452,7 +458,9 @@ export const ImportJsonModal: React.FC<ImportJsonModalProps> = ({
               {isImporting ? (
                 <>
                   <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
-                  Mengimpor Data...
+                  {importProgress && importProgress.total > 0
+                    ? `Mengimpor (${importProgress.current}/${importProgress.total})...`
+                    : 'Mengimpor Data...'}
                 </>
               ) : (
                 <>

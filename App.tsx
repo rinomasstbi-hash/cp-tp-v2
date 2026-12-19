@@ -626,8 +626,9 @@ const App: React.FC = () => {
 
   const handleImportSuccess = async (message: string) => {
     setTransientMessage(message);
+    // Clear ALL cached subjects so every subject loads freshly imported data
+    tpsCache.current = {};
     if (selectedSubject) {
-      delete tpsCache.current[selectedSubject];
       loadTPsForSubject(selectedSubject);
     }
     apiService.getTPCountsBySubject().then(counts => setTpCounts(counts)).catch(() => {});
@@ -3040,7 +3041,15 @@ const App: React.FC = () => {
               setProsemData(null);
               setRpmData(null);
               tpsCache.current = {};
+              setTpCounts({});
               setTransientMessage('Database berhasil dikosongkan! Seluruh data perangkat ajar telah dibersihkan.');
+            }}
+            onDataChanged={() => {
+              tpsCache.current = {};
+              apiService.getTPCountsBySubject().then(counts => setTpCounts(counts)).catch(() => {});
+              if (selectedSubject) {
+                loadTPsForSubject(selectedSubject);
+              }
             }}
           />
         );

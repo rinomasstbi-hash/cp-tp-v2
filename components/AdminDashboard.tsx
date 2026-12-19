@@ -8,6 +8,7 @@ interface AdminDashboardProps {
   onOpenImportModal?: () => void;
   onOpenExportModal?: () => void;
   onDatabaseCleared?: () => void;
+  onDataChanged?: () => void;
 }
 
 const AdminDashboard: React.FC<AdminDashboardProps> = ({
@@ -17,6 +18,7 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onOpenImportModal,
   onOpenExportModal,
   onDatabaseCleared,
+  onDataChanged,
 }) => {
   return (
     <div className="max-w-7xl mx-auto p-4 sm:p-6 lg:p-8 animate-in fade-in duration-300">
@@ -43,6 +45,7 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({
             onOpenImportModal={onOpenImportModal}
             onOpenExportModal={onOpenExportModal}
             onDatabaseCleared={onDatabaseCleared}
+            onDataChanged={onDataChanged}
           />
         </section>
       </div>

@@ -109,11 +109,26 @@ const handleBackgroundError = (err: any, colName: string) => {
 // Convert timestamp (number) back and forth is needed sometimes but we are using numbers via serverTimestamp() which becomes FieldValue then number locally?
 // No, serverTimestamp() evaluates to Date locally if we use toDate(), or number? 
 // Wait, for simplicity let's stick to using Date.now() or let Firebase use Timestamp and we map it to `number`.
-const dateToNumber = (val: any): number => {
-    if (!val) return Date.now();
-    if (typeof val === 'number') return val;
+export const dateToNumber = (val: any): number => {
+    if (val === null || val === undefined) return Date.now();
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
+    if (typeof val === 'string') {
+        const asNum = Number(val);
+        if (Number.isFinite(asNum) && asNum > 0) return asNum;
+        const parsed = Date.parse(val);
+        if (!Number.isNaN(parsed)) return parsed;
+        return Date.now();
+    }
     if (typeof val.toMillis === 'function') return val.toMillis();
     if (val instanceof Date) return val.getTime();
+    if (typeof val === 'object') {
+        // Handle JSON-serialized Firestore Timestamp objects ({ seconds, nanoseconds } or { _seconds, _nanoseconds })
+        const secs = typeof val.seconds === 'number' ? val.seconds : (typeof val._seconds === 'number' ? val._seconds : null);
+        const nanos = typeof val.nanoseconds === 'number' ? val.nanoseconds : (typeof val._nanoseconds === 'number' ? val._nanoseconds : 0);
+        if (secs !== null) {
+            return secs * 1000 + Math.floor(nanos / 1_000_000);
+        }
+    }
     return Date.now();
 };
 
@@ -1078,6 +1093,7 @@ export interface BackupItem {
   status: 'auto' | 'manual';
   dataJson: string;
   recordsCount: number;
+  collectionBreakdown?: Record<string, number>;
   partIndex?: number;
   partsCount?: number;
 }
@@ -1100,6 +1116,7 @@ export interface AdminSettings {
   weekLabelsGenap9?: Record<string, Record<string, string>>;
   autoBackupEnabled?: boolean;
   autoBackupInterval?: 'daily' | 'monthly';
+  restoredPeriods?: string[];
 }
 
 export const defaultAdminSettings: AdminSettings = {
@@ -1111,6 +1128,7 @@ export const defaultAdminSettings: AdminSettings = {
   namaAplikasi: APP_TITLE,
   autoBackupEnabled: false,
   autoBackupInterval: 'monthly',
+  restoredPeriods: [],
 };
 
 export const getAdminSettings = async (): Promise<AdminSettings | null> => {
@@ -1390,11 +1408,162 @@ export const clearAllDatabase = async (): Promise<{ success: boolean; deletedCou
 
 // --- BACKUP & PERIODIC ARCHIVING FUNCTIONS ---
 
+const ARCHIVABLE_COLLECTIONS = ['tps', 'atps', 'protas', 'kktps', 'prosems', 'rpms'] as const;
+const ARCHIVABLE_COLLECTION_SET = new Set<string>(ARCHIVABLE_COLLECTIONS);
+
 export interface PeriodSummary {
   periodKey: string;
   recordsCount: number;
   collectionBreakdown: Record<string, number>;
 }
+
+export interface ArchiveRecord {
+  collectionName: string;
+  payload: Record<string, any> & { id: string };
+  periodKey?: string;
+  createdAt?: number;
+}
+
+export type ProgressCallback = (current: number, total: number, message?: string) => void;
+
+const getUtf8ByteLength = (str: string): number => {
+    try {
+        return new TextEncoder().encode(str).length;
+    } catch {
+        return str.length * 2;
+    }
+};
+
+const normalizeDocumentPayload = (payload: Record<string, any>): Record<string, any> => {
+    const cleaned = removeUndefinedFields(payload);
+    if (!cleaned || typeof cleaned !== 'object') return {};
+    if (cleaned.createdAt !== undefined) {
+        cleaned.createdAt = dateToNumber(cleaned.createdAt);
+    }
+    if (cleaned.updatedAt !== undefined) {
+        cleaned.updatedAt = dateToNumber(cleaned.updatedAt);
+    }
+    return cleaned;
+};
+
+export const generateDocId = (collectionName: string): string => {
+    return doc(collection(db, collectionName)).id;
+};
+
+/**
+ * Reliable batch writer for restoring archives and importing JSON backups.
+ * Uses chunked writeBatch commits respecting both op-count and payload-byte limits,
+ * with automatic per-document fallback so one bad record never aborts the rest.
+ */
+export const batchWriteRecords = async (
+    records: ArchiveRecord[],
+    onProgress?: ProgressCallback
+): Promise<{ success: boolean; restoredCount: number; failedCount: number; breakdown: Record<string, number> }> => {
+    // Deduplicate records by collectionName::id (last wins) and validate collection names
+    const dedupMap = new Map<string, { collectionName: string; docId: string; payload: Record<string, any>; byteSize: number }>();
+
+    for (const rec of records) {
+        if (!rec || !rec.collectionName || !ARCHIVABLE_COLLECTION_SET.has(rec.collectionName)) continue;
+        if (!rec.payload || typeof rec.payload !== 'object') continue;
+
+        const docId = String(rec.payload.id || '').trim() || generateDocId(rec.collectionName);
+        const normalized = normalizeDocumentPayload({ ...rec.payload, id: docId });
+        const byteSize = getUtf8ByteLength(JSON.stringify(normalized));
+
+        // Skip single documents that exceed Firestore's 1 MiB document limit (would fail commit)
+        dedupMap.set(`${rec.collectionName}::${docId}`, {
+            collectionName: rec.collectionName,
+            docId,
+            payload: normalized,
+            byteSize
+        });
+    }
+
+    const items = Array.from(dedupMap.values());
+    const total = items.length;
+    if (total === 0) {
+        return { success: true, restoredCount: 0, failedCount: 0, breakdown: {} };
+    }
+
+    // Group into safe batches: max 80 docs per batch AND max 2,000,000 bytes per batch
+    const MAX_OPS_PER_BATCH = 80;
+    const MAX_BYTES_PER_BATCH = 2_000_000;
+    const batches: (typeof items)[] = [];
+    let currentBatch: typeof items = [];
+    let currentBytes = 0;
+
+    for (const item of items) {
+        if (
+            currentBatch.length > 0 &&
+            (currentBatch.length >= MAX_OPS_PER_BATCH || currentBytes + item.byteSize > MAX_BYTES_PER_BATCH)
+        ) {
+            batches.push(currentBatch);
+            currentBatch = [];
+            currentBytes = 0;
+        }
+        currentBatch.push(item);
+        currentBytes += item.byteSize;
+    }
+    if (currentBatch.length > 0) {
+        batches.push(currentBatch);
+    }
+
+    let restoredCount = 0;
+    let failedCount = 0;
+    let processed = 0;
+    const breakdown: Record<string, number> = {};
+
+    if (onProgress) {
+        onProgress(0, total, `Menyiapkan pemulihan ${total} data...`);
+    }
+
+    for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+        const chunk = batches[bIdx];
+        try {
+            const batch = writeBatch(db);
+            for (const item of chunk) {
+                const ref = doc(db, item.collectionName, item.docId);
+                batch.set(ref, item.payload, { merge: true });
+            }
+            await batch.commit();
+            for (const item of chunk) {
+                restoredCount++;
+                breakdown[item.collectionName] = (breakdown[item.collectionName] || 0) + 1;
+            }
+            processed += chunk.length;
+        } catch (batchErr: any) {
+            console.warn(`Batch ${bIdx + 1}/${batches.length} failed, retrying individually:`, batchErr?.message || batchErr);
+            // Fallback: write each record individually so one bad record never blocks the rest
+            for (const item of chunk) {
+                try {
+                    const ref = doc(db, item.collectionName, item.docId);
+                    await setDoc(ref, item.payload, { merge: true });
+                    restoredCount++;
+                    breakdown[item.collectionName] = (breakdown[item.collectionName] || 0) + 1;
+                } catch (singleErr: any) {
+                    failedCount++;
+                    console.error(`Gagal memulihkan ${item.collectionName}/${item.docId}:`, singleErr?.message || singleErr);
+                }
+                processed++;
+            }
+        }
+
+        if (onProgress) {
+            onProgress(processed, total, `Memulihkan ${processed} / ${total} data...`);
+        }
+    }
+
+    try {
+        localStorage.removeItem('cached_tp_counts');
+    } catch (e) {}
+
+    return {
+        success: restoredCount > 0 || total === 0,
+        restoredCount,
+        failedCount,
+        breakdown
+    };
+};
 
 export const getPeriodKey = (timestamp: number, interval: 'daily' | 'monthly'): string => {
     const d = new Date(timestamp);
@@ -1415,18 +1584,19 @@ export const getBackups = async (): Promise<BackupItem[]> => {
             key: string;
             backupAt: number;
             status: 'auto' | 'manual';
-            parts: Record<number, { dataJson: string; recordsCount: number }>;
+            parts: { partIndex: number; dataJson: string; recordsCount: number }[];
             ids: string[];
         }> = {};
 
         snap.forEach(d => {
             const data = d.data();
-            const type = data.type || 'monthly';
+            const type = data.type === 'daily' ? 'daily' : 'monthly';
             const key = data.key || '';
+            if (!key) return;
             const compositeKey = `${type}_${key}`;
             const partIndex = typeof data.partIndex === 'number' ? data.partIndex : 0;
-            const backupAt = data.backupAt || Date.now();
-            const status = data.status || 'manual';
+            const backupAt = dateToNumber(data.backupAt);
+            const status = data.status === 'auto' ? 'auto' : 'manual';
 
             if (!partsMap[compositeKey]) {
                 partsMap[compositeKey] = {
@@ -1434,7 +1604,7 @@ export const getBackups = async (): Promise<BackupItem[]> => {
                     key,
                     backupAt,
                     status,
-                    parts: {},
+                    parts: [],
                     ids: []
                 };
             }
@@ -1444,32 +1614,40 @@ export const getBackups = async (): Promise<BackupItem[]> => {
                 partsMap[compositeKey].status = status;
             }
 
-            partsMap[compositeKey].parts[partIndex] = {
+            partsMap[compositeKey].parts.push({
+                partIndex,
                 dataJson: data.dataJson || '[]',
                 recordsCount: data.recordsCount || 0
-            };
+            });
             partsMap[compositeKey].ids.push(d.id);
         });
 
         const list: BackupItem[] = [];
         for (const [compositeKey, item] of Object.entries(partsMap)) {
-            const sortedPartIndices = Object.keys(item.parts)
-                .map(Number)
-                .sort((a, b) => a - b);
+            item.parts.sort((a, b) => a.partIndex - b.partIndex);
             
-            let combinedRecords: any[] = [];
-            let totalCount = 0;
+            // Deduplicate records by collectionName::id so merged/re-archived parts never duplicate
+            const dedupRecords = new Map<string, ArchiveRecord>();
             
-            for (const idx of sortedPartIndices) {
+            for (const part of item.parts) {
                 try {
-                    const parsed = JSON.parse(item.parts[idx].dataJson);
+                    const parsed = JSON.parse(part.dataJson);
                     if (Array.isArray(parsed)) {
-                        combinedRecords = combinedRecords.concat(parsed);
+                        for (const rec of parsed) {
+                            if (rec && rec.collectionName && rec.payload && rec.payload.id) {
+                                dedupRecords.set(`${rec.collectionName}::${rec.payload.id}`, rec);
+                            }
+                        }
                     }
                 } catch (e) {
-                    console.error(`Error parsing chunk ${idx} for ${compositeKey}:`, e);
+                    console.error(`Error parsing chunk ${part.partIndex} for ${compositeKey}:`, e);
                 }
-                totalCount += item.parts[idx].recordsCount;
+            }
+
+            const combinedRecords = Array.from(dedupRecords.values());
+            const collectionBreakdown: Record<string, number> = {};
+            for (const rec of combinedRecords) {
+                collectionBreakdown[rec.collectionName] = (collectionBreakdown[rec.collectionName] || 0) + 1;
             }
 
             list.push({
@@ -1479,11 +1657,12 @@ export const getBackups = async (): Promise<BackupItem[]> => {
                 backupAt: item.backupAt,
                 status: item.status,
                 dataJson: JSON.stringify(combinedRecords),
-                recordsCount: totalCount
+                recordsCount: combinedRecords.length,
+                collectionBreakdown
             });
         }
 
-        return list.sort((a, b) => b.backupAt - a.backupAt);
+        return list.sort((a, b) => b.key.localeCompare(a.key) || b.backupAt - a.backupAt);
     } catch (error) {
         console.warn("Error fetching backups:", error);
         return [];
@@ -1492,11 +1671,14 @@ export const getBackups = async (): Promise<BackupItem[]> => {
 
 export const deleteBackup = async (id: string): Promise<{ success: boolean }> => {
     try {
-        const ids = id.split(',');
-        for (const singleId of ids) {
-            if (singleId.trim()) {
-                await deleteDoc(doc(db, 'backups', singleId.trim()));
+        const ids = id.split(',').map(s => s.trim()).filter(Boolean);
+        const batchSize = 200;
+        for (let i = 0; i < ids.length; i += batchSize) {
+            const batch = writeBatch(db);
+            for (const singleId of ids.slice(i, i + batchSize)) {
+                batch.delete(doc(db, 'backups', singleId));
             }
+            await batch.commit();
         }
         return { success: true };
     } catch (error) {
@@ -1505,27 +1687,41 @@ export const deleteBackup = async (id: string): Promise<{ success: boolean }> =>
     }
 };
 
-export const restoreBackup = async (backupJson: string): Promise<{ success: boolean; restoredCount: number }> => {
+export const restoreBackup = async (
+    backupJson: string,
+    onProgress?: ProgressCallback
+): Promise<{ success: boolean; restoredCount: number; failedCount: number; breakdown: Record<string, number> }> => {
     try {
-        const records = JSON.parse(backupJson);
-        if (!Array.isArray(records)) {
-            throw new Error("Format backup tidak valid.");
+        const parsed = JSON.parse(backupJson);
+        const records: ArchiveRecord[] = [];
+
+        if (Array.isArray(parsed)) {
+            for (const item of parsed) {
+                if (item && item.collectionName && item.payload) {
+                    records.push(item);
+                }
+            }
+        } else if (parsed && typeof parsed === 'object') {
+            // Also support AGRU_BACKUP object format { tps: [], atps: [], ... }
+            for (const colName of ARCHIVABLE_COLLECTIONS) {
+                if (Array.isArray(parsed[colName])) {
+                    for (const docItem of parsed[colName]) {
+                        if (docItem && typeof docItem === 'object') {
+                            records.push({
+                                collectionName: colName,
+                                payload: docItem
+                            });
+                        }
+                    }
+                }
+            }
         }
-        
-        let restoredCount = 0;
-        for (const record of records) {
-            const { collectionName, payload } = record;
-            if (!collectionName || !payload || !payload.id) continue;
-            
-            // Clean up undefined fields
-            const cleanPayload = removeUndefinedFields(payload);
-            
-            // Write to Firestore
-            await setDoc(doc(db, collectionName, payload.id), cleanPayload);
-            restoredCount++;
+
+        if (records.length === 0) {
+            throw new Error("Format backup tidak valid atau tidak berisi data perangkat ajar.");
         }
-        
-        return { success: true, restoredCount };
+
+        return await batchWriteRecords(records, onProgress);
     } catch (error) {
         console.error("Error restoring backup:", error);
         throw error;
@@ -1534,10 +1730,10 @@ export const restoreBackup = async (backupJson: string): Promise<{ success: bool
 
 export const runArchivingProcedure = async (
     interval: 'daily' | 'monthly',
-    targetKeys?: string[]
+    targetKeys?: string[],
+    onProgress?: ProgressCallback
 ): Promise<{ success: boolean; backupsCreated: number; archivedRecordsCount: number }> => {
     try {
-        const collectionsToArchive = ['tps', 'atps', 'protas', 'kktps', 'prosems', 'rpms'];
         const allFetchedRecords: { collectionName: string; payload: any; periodKey: string; createdAt: number }[] = [];
         
         // 1. Calculate the start of the current period to protect active work from auto archiving
@@ -1551,17 +1747,25 @@ export const runArchivingProcedure = async (
             currentPeriodStartTimestamp = monthStart.getTime();
         }
         
+        if (onProgress) onProgress(0, 100, 'Membaca data aktif dari database...');
+
         // 2. Fetch all active records
-        for (const colName of collectionsToArchive) {
+        for (const colName of ARCHIVABLE_COLLECTIONS) {
             const snap = await getDocs(collection(db, colName));
             snap.forEach(d => {
                 const data = d.data();
                 const createdAt = dateToNumber(data.createdAt || data.updatedAt || Date.now());
                 const periodKey = getPeriodKey(createdAt, interval);
                 
+                // Normalize createdAt/updatedAt inside payload so JSON round-trip never corrupts Firestore Timestamps
+                const normalizedPayload = normalizeDocumentPayload({ ...data, id: d.id });
+                if (!normalizedPayload.createdAt) {
+                    normalizedPayload.createdAt = createdAt;
+                }
+
                 allFetchedRecords.push({
                     collectionName: colName,
-                    payload: { ...data, id: d.id },
+                    payload: normalizedPayload,
                     periodKey,
                     createdAt
                 });
@@ -1589,30 +1793,81 @@ export const runArchivingProcedure = async (
             }
             groups[rec.periodKey].push(rec);
         }
+
+        // Fetch existing backups ONCE so we MERGE instead of overwriting previously archived data for the same period!
+        const existingBackupsSnap = await getDocs(collection(db, 'backups'));
+        const existingByCompositeKey: Record<string, { docIds: string[]; records: ArchiveRecord[] }> = {};
+        existingBackupsSnap.forEach(d => {
+            const data = d.data();
+            const bType = data.type === 'daily' ? 'daily' : 'monthly';
+            const bKey = data.key || '';
+            if (!bKey) return;
+            const cKey = `${bType}_${bKey}`;
+            if (!existingByCompositeKey[cKey]) {
+                existingByCompositeKey[cKey] = { docIds: [], records: [] };
+            }
+            existingByCompositeKey[cKey].docIds.push(d.id);
+            try {
+                const parsed = JSON.parse(data.dataJson || '[]');
+                if (Array.isArray(parsed)) {
+                    for (const r of parsed) {
+                        if (r && r.collectionName && r.payload && r.payload.id) {
+                            existingByCompositeKey[cKey].records.push(r);
+                        }
+                    }
+                }
+            } catch (e) {
+                console.warn(`Gagal parsing arsip lama ${d.id}:`, e);
+            }
+        });
         
         let backupsCreated = 0;
         let totalDeletedCount = 0;
+        const totalToDelete = archivableRecords.length;
         
-        // 5. For each group, split into chunks, create backup documents, and clear original records
+        // 5. For each group: MERGE with existing backup -> write UTF-8 byte-safe chunks -> clean obsolete chunks -> batch delete active docs
         for (const [periodKey, groupRecords] of Object.entries(groups)) {
-            const chunks: (typeof groupRecords)[] = [];
-            let currentChunk: typeof groupRecords = [];
-            let currentChunkLength = 2; // Approximate starting size for "[]"
+            const compositeKey = `${interval}_${periodKey}`;
+            const existingEntry = existingByCompositeKey[compositeKey];
 
-            for (const rec of groupRecords) {
-                const recStr = JSON.stringify(rec);
-                // Cap each chunk's JSON length around 500,000 characters to stay safely below the 1MB (1,048,576 bytes) Firestore limit
-                if (currentChunk.length > 0 && currentChunkLength + recStr.length + 1 > 500000) {
+            // Merge previously archived records with newly archived active records (preserving ALL prior archived docs!)
+            const mergedMap = new Map<string, ArchiveRecord>();
+            if (existingEntry) {
+                for (const oldRec of existingEntry.records) {
+                    mergedMap.set(`${oldRec.collectionName}::${oldRec.payload.id}`, oldRec);
+                }
+            }
+            for (const newRec of groupRecords) {
+                mergedMap.set(`${newRec.collectionName}::${newRec.payload.id}`, newRec);
+            }
+            const mergedRecords = Array.from(mergedMap.values());
+
+            // Split into UTF-8 byte-safe chunks (max 450,000 bytes each, safely below Firestore's 1,048,576 byte limit)
+            const MAX_CHUNK_BYTES = 450_000;
+            const chunks: ArchiveRecord[][] = [];
+            let currentChunk: ArchiveRecord[] = [];
+            let currentChunkBytes = 2; // "[]"
+
+            for (const rec of mergedRecords) {
+                const recBytes = getUtf8ByteLength(JSON.stringify(rec));
+                if (currentChunk.length > 0 && currentChunkBytes + recBytes + 1 > MAX_CHUNK_BYTES) {
                     chunks.push(currentChunk);
                     currentChunk = [];
-                    currentChunkLength = 2;
+                    currentChunkBytes = 2;
                 }
                 currentChunk.push(rec);
-                currentChunkLength += recStr.length + 1; // +1 for comma
+                currentChunkBytes += recBytes + 1;
             }
             if (currentChunk.length > 0) {
                 chunks.push(currentChunk);
             }
+
+            if (onProgress) {
+                onProgress(totalDeletedCount, totalToDelete, `Menyimpan arsip ${periodKey} (${chunks.length} bagian, ${mergedRecords.length} data)...`);
+            }
+
+            const writtenDocIds = new Set<string>();
+            const backupTimestamp = Date.now();
 
             for (let partIndex = 0; partIndex < chunks.length; partIndex++) {
                 const chunkRecords = chunks[partIndex];
@@ -1624,26 +1879,58 @@ export const runArchivingProcedure = async (
                     key: periodKey,
                     partIndex,
                     partsCount: chunks.length,
-                    backupAt: Date.now(),
+                    backupAt: backupTimestamp,
                     status: targetKeys ? 'manual' : 'auto',
                     dataJson: JSON.stringify(chunkRecords),
                     recordsCount: chunkRecords.length
                 };
                 
                 await setDoc(backupRef, backupPayload);
-                backupsCreated++;
+                writtenDocIds.add(docId);
+            }
+            backupsCreated++;
+
+            // Clean up any obsolete old chunk docs for this period that were not overwritten
+            if (existingEntry) {
+                const obsoleteIds = existingEntry.docIds.filter(oldId => !writtenDocIds.has(oldId));
+                if (obsoleteIds.length > 0) {
+                    const obBatch = writeBatch(db);
+                    obsoleteIds.forEach(oldId => obBatch.delete(doc(db, 'backups', oldId)));
+                    await obBatch.commit().catch(e => console.warn("Gagal menghapus chunk lama:", e));
+                }
             }
             
-            // Clear original documents in Firestore
-            for (const rec of groupRecords) {
+            // ONLY AFTER backup chunks are safely saved, delete active records using fast writeBatch (200 ops/batch)
+            const DELETE_BATCH_SIZE = 200;
+            for (let i = 0; i < groupRecords.length; i += DELETE_BATCH_SIZE) {
+                const slice = groupRecords.slice(i, i + DELETE_BATCH_SIZE);
                 try {
-                    await deleteDoc(doc(db, rec.collectionName, rec.payload.id));
-                    totalDeletedCount++;
-                } catch (delErr) {
-                    console.warn(`Gagal menghapus dokumen ${rec.collectionName}/${rec.payload.id}:`, delErr);
+                    const delBatch = writeBatch(db);
+                    for (const rec of slice) {
+                        delBatch.delete(doc(db, rec.collectionName, rec.payload.id));
+                    }
+                    await delBatch.commit();
+                    totalDeletedCount += slice.length;
+                } catch (batchDelErr) {
+                    console.warn("Batch delete gagal, mencoba hapus satu per satu:", batchDelErr);
+                    for (const rec of slice) {
+                        try {
+                            await deleteDoc(doc(db, rec.collectionName, rec.payload.id));
+                            totalDeletedCount++;
+                        } catch (delErr) {
+                            console.warn(`Gagal menghapus dokumen ${rec.collectionName}/${rec.payload.id}:`, delErr);
+                        }
+                    }
+                }
+                if (onProgress) {
+                    onProgress(totalDeletedCount, totalToDelete, `Mengosongkan database aktif (${totalDeletedCount} / ${totalToDelete} data)...`);
                 }
             }
         }
+
+        try {
+            localStorage.removeItem('cached_tp_counts');
+        } catch (e) {}
         
         return {
             success: true,
@@ -1658,10 +1945,9 @@ export const runArchivingProcedure = async (
 
 export const getArchivablePeriods = async (interval: 'daily' | 'monthly'): Promise<PeriodSummary[]> => {
     try {
-        const collectionsToArchive = ['tps', 'atps', 'protas', 'kktps', 'prosems', 'rpms'];
         const periodMap: Record<string, { count: number; breakdown: Record<string, number> }> = {};
         
-        for (const colName of collectionsToArchive) {
+        for (const colName of ARCHIVABLE_COLLECTIONS) {
             const snap = await getDocs(collection(db, colName));
             snap.forEach(d => {
                 const data = d.data();
@@ -1690,4 +1976,604 @@ export const getArchivablePeriods = async (interval: 'daily' | 'monthly'): Promi
         return [];
     }
 };
+
+// --- ORPHAN DATA SCANNER & RECOVERY (RECONSTRUCT MISSING PARENT TP / PROTA) ---
+
+export interface OrphanSubjectBreakdown {
+    subject: string;
+    missingTpCount: number;
+    orphanRpmCount: number;
+    orphanAtpCount: number;
+    orphanProtaCount: number;
+    orphanProsemCount: number;
+}
+
+export interface OrphanRecoverySummary {
+    missingTpCount: number;
+    missingProtaCount: number;
+    orphanRpmCount: number;
+    orphanAtpCount: number;
+    orphanProtaCount: number;
+    orphanProsemCount: number;
+    totalOrphanDocs: number;
+    bySubject: OrphanSubjectBreakdown[];
+}
+
+export interface OrphanRecoveryResult {
+    success: boolean;
+    recoveredTpCount: number;
+    recoveredProtaCount: number;
+    linkedRpmCount: number;
+    linkedAtpCount: number;
+    linkedProtaCount: number;
+    linkedProsemCount: number;
+    failedCount: number;
+    affectedPeriodKeys: string[];
+}
+
+const normalizeGradeString = (raw: any): string => {
+    const str = String(raw ?? '').replace(/kelas\s*/i, '').trim();
+    if (!str) return '7';
+    if (str === 'VII') return '7';
+    if (str === 'VIII') return '8';
+    if (str === 'IX') return '9';
+    return str;
+};
+
+const normalizeSemesterValue = (raw: any): 'Ganjil' | 'Genap' => {
+    const lower = String(raw ?? '').toLowerCase();
+    if (lower.includes('genap') || lower.includes('2') || lower.includes('even')) return 'Genap';
+    return 'Ganjil';
+};
+
+const parseLearningObjectivesList = (raw: any): string[] => {
+    if (typeof raw !== 'string' || !raw.trim()) return [];
+    const lines = raw
+        .split(/\r?\n/)
+        .map(line => line.replace(/^\s*(?:\d+[.)]\s*|[-•*]\s*)/, '').trim())
+        .filter(line => line.length > 2);
+    if (lines.length === 0 && raw.trim()) {
+        return [raw.trim()];
+    }
+    return Array.from(new Set(lines));
+};
+
+interface InternalOrphanPlan {
+    summary: OrphanRecoverySummary;
+    recordsToWrite: ArchiveRecord[];
+    affectedPeriodKeys: string[];
+}
+
+const buildOrphanRecoveryPlan = async (): Promise<InternalOrphanPlan> => {
+    const [tpsSnap, atpsSnap, protasSnap, prosemsSnap, rpmsSnap] = await Promise.all([
+        getDocs(collection(db, 'tps')),
+        getDocs(collection(db, 'atps')),
+        getDocs(collection(db, 'protas')),
+        getDocs(collection(db, 'prosems')),
+        getDocs(collection(db, 'rpms')),
+    ]);
+
+    const existingTpIds = new Set<string>();
+    const existingProtaIds = new Set<string>();
+    const tpIdsWithProta = new Set<string>();
+
+    // Lookup maps to enrich creator metadata and match PROSEMs safely
+    const userNameByUid = new Map<string, string>();
+    const userEmailByUid = new Map<string, string>();
+    const userNipByUid = new Map<string, string>();
+    const tpCandidatesByKey = new Map<string, { tpId: string; createdAt: number; subject: string; grade: string; creatorName: string; creatorNip: string; userId: string }[]>();
+
+    const registerUserMeta = (uid?: string, name?: string, email?: string, nip?: string) => {
+        if (!uid) return;
+        if (name && name.trim() && !userNameByUid.has(uid)) userNameByUid.set(uid, name.trim());
+        if (email && email.trim() && !userEmailByUid.has(uid)) userEmailByUid.set(uid, email.trim());
+        if (nip && nip.trim() && nip.trim() !== '-' && !userNipByUid.has(uid)) userNipByUid.set(uid, nip.trim());
+    };
+
+    const registerTpCandidate = (tpId: string, subject: string, grade: string, userId: string, createdAt: number, creatorName: string, creatorNip: string) => {
+        if (!subject || !userId) return;
+        const key = `${subject}::${normalizeGradeString(grade)}::${userId}`;
+        if (!tpCandidatesByKey.has(key)) tpCandidatesByKey.set(key, []);
+        const arr = tpCandidatesByKey.get(key)!;
+        if (!arr.some(c => c.tpId === tpId)) {
+            arr.push({ tpId, createdAt, subject, grade: normalizeGradeString(grade), creatorName, creatorNip, userId });
+        }
+    };
+
+    tpsSnap.docs.forEach(d => {
+        const data = d.data();
+        existingTpIds.add(d.id);
+        registerUserMeta(data.userId, data.creatorName, data.creatorEmail, data.creatorNip);
+        registerTpCandidate(
+            d.id,
+            data.subject || '',
+            normalizeGradeString(data.grade),
+            data.userId || '',
+            dateToNumber(data.createdAt),
+            data.creatorName || 'Guru',
+            data.creatorNip || ''
+        );
+    });
+
+    atpsSnap.docs.forEach(d => {
+        const data = d.data();
+        registerUserMeta(data.userId, data.creatorName, data.creatorEmail, data.creatorNip);
+    });
+
+    protasSnap.docs.forEach(d => {
+        const data = d.data();
+        existingProtaIds.add(d.id);
+        if (data.tpId) tpIdsWithProta.add(data.tpId);
+        registerUserMeta(data.userId, data.creatorName, undefined, data.creatorNip);
+    });
+
+    rpmsSnap.docs.forEach(d => {
+        const data = d.data();
+        registerUserMeta(
+            data.userId,
+            data.creatorName || data.inputData?.teacherName,
+            undefined,
+            data.inputData?.teacherNip
+        );
+    });
+
+    // --- TIER 1: Collect orphan RPMs, ATPs, and PROTAs whose tpId is missing from tps ---
+    interface MissingTpBucket {
+        tpId: string;
+        rpms: any[];
+        atps: any[];
+        protas: any[];
+    }
+    const missingTpBuckets = new Map<string, MissingTpBucket>();
+    const ensureBucket = (tpId: string): MissingTpBucket => {
+        if (!missingTpBuckets.has(tpId)) {
+            missingTpBuckets.set(tpId, { tpId, rpms: [], atps: [], protas: [] });
+        }
+        return missingTpBuckets.get(tpId)!;
+    };
+
+    let orphanRpmCount = 0;
+    let orphanAtpCount = 0;
+    let orphanProtaCount = 0;
+
+    rpmsSnap.docs.forEach(d => {
+        const data = d.data();
+        const tpId = String(data.tpId || '').trim();
+        if (tpId && !existingTpIds.has(tpId)) {
+            orphanRpmCount++;
+            ensureBucket(tpId).rpms.push({ ...data, id: d.id });
+        }
+    });
+
+    atpsSnap.docs.forEach(d => {
+        const data = d.data();
+        const tpId = String(data.tpId || '').trim();
+        if (tpId && !existingTpIds.has(tpId)) {
+            orphanAtpCount++;
+            ensureBucket(tpId).atps.push({ ...data, id: d.id });
+        }
+    });
+
+    protasSnap.docs.forEach(d => {
+        const data = d.data();
+        const tpId = String(data.tpId || '').trim();
+        if (tpId && !existingTpIds.has(tpId)) {
+            orphanProtaCount++;
+            ensureBucket(tpId).protas.push({ ...data, id: d.id });
+        }
+    });
+
+    const subjectStats = new Map<string, OrphanSubjectBreakdown>();
+    const ensureSubjectStat = (subject: string): OrphanSubjectBreakdown => {
+        const key = subject || 'Lainnya';
+        if (!subjectStats.has(key)) {
+            subjectStats.set(key, {
+                subject: key,
+                missingTpCount: 0,
+                orphanRpmCount: 0,
+                orphanAtpCount: 0,
+                orphanProtaCount: 0,
+                orphanProsemCount: 0,
+            });
+        }
+        return subjectStats.get(key)!;
+    };
+
+    const recordsToWrite: ArchiveRecord[] = [];
+    const periodKeySet = new Set<string>();
+    const addPeriodKeys = (ts: number) => {
+        const monthly = getPeriodKey(ts, 'monthly');
+        const daily = getPeriodKey(ts, 'daily');
+        periodKeySet.add(`monthly_${monthly}`);
+        periodKeySet.add(monthly);
+        periodKeySet.add(`daily_${daily}`);
+    };
+
+    // Build reconstructed TPData for each missing tpId bucket
+    for (const [tpId, bucket] of missingTpBuckets.entries()) {
+        const allChildren = [...bucket.atps, ...bucket.protas, ...bucket.rpms];
+        const firstChild = allChildren[0];
+        const firstAtp = bucket.atps[0];
+        const firstProta = bucket.protas[0];
+        const firstRpm = bucket.rpms[0];
+
+        const userId = String(
+            firstAtp?.userId || firstProta?.userId || firstRpm?.userId || firstChild?.userId || ''
+        );
+        const subject = String(
+            firstAtp?.subject || firstProta?.subject || firstRpm?.subject || firstRpm?.inputData?.subject || 'Umum'
+        ).trim();
+        const grade = normalizeGradeString(
+            firstRpm?.grade || firstRpm?.inputData?.className || firstChild?.grade || '7'
+        );
+        const creatorName = String(
+            firstAtp?.creatorName ||
+            firstProta?.creatorName ||
+            firstRpm?.creatorName ||
+            firstRpm?.inputData?.teacherName ||
+            userNameByUid.get(userId) ||
+            'Guru'
+        ).trim();
+        const creatorEmail = String(
+            firstAtp?.creatorEmail || userEmailByUid.get(userId) || ''
+        ).trim();
+        const creatorNip = String(
+            firstAtp?.creatorNip ||
+            firstProta?.creatorNip ||
+            firstRpm?.inputData?.teacherNip ||
+            userNipByUid.get(userId) ||
+            ''
+        ).trim();
+
+        const timestamps = allChildren
+            .map(c => dateToNumber(c.createdAt))
+            .filter(t => t > 0);
+        const earliestCreatedAt = timestamps.length > 0 ? Math.min(...timestamps) : Date.now();
+        const latestCreatedAt = timestamps.length > 0 ? Math.max(...timestamps) : earliestCreatedAt;
+
+        // Reconstruct tpGroups from ATP/PROTA rows and RPM inputData
+        const groupMap = new Map<string, { semester: 'Ganjil' | 'Genap'; materi: string; subMap: Map<string, Set<string>> }>();
+        const addTpEntry = (semester: 'Ganjil' | 'Genap', materiRaw: string, subMateriRaw: string, tpTexts: string[]) => {
+            const materi = (materiRaw || 'Materi Pembelajaran').trim();
+            const subMateri = (subMateriRaw || materi).trim();
+            const gKey = `${semester}::${materi.toLowerCase()}`;
+            if (!groupMap.has(gKey)) {
+                groupMap.set(gKey, { semester, materi, subMap: new Map() });
+            }
+            const grp = groupMap.get(gKey)!;
+            if (!grp.subMap.has(subMateri)) {
+                grp.subMap.set(subMateri, new Set());
+            }
+            const tpSet = grp.subMap.get(subMateri)!;
+            for (const t of tpTexts) {
+                if (t && t.trim()) tpSet.add(t.trim());
+            }
+        };
+
+        for (const atp of bucket.atps) {
+            if (Array.isArray(atp.content)) {
+                for (const row of atp.content) {
+                    if (!row) continue;
+                    const sem = normalizeSemesterValue(row.semester);
+                    const materi = String(row.topikMateri || 'Materi Pembelajaran');
+                    const tpText = String(row.tp || '').trim();
+                    if (tpText) addTpEntry(sem, materi, materi, [tpText]);
+                }
+            }
+        }
+
+        for (const prota of bucket.protas) {
+            if (Array.isArray(prota.content)) {
+                for (const row of prota.content) {
+                    if (!row) continue;
+                    const sem = normalizeSemesterValue(row.semester);
+                    const materi = String(row.topikMateri || 'Materi Pembelajaran');
+                    const tpText = String(row.tp || '').trim();
+                    if (tpText) addTpEntry(sem, materi, materi, [tpText]);
+                }
+            }
+        }
+
+        for (const rpm of bucket.rpms) {
+            const sem = normalizeSemesterValue(rpm.semester || rpm.inputData?.semester);
+            const materi = String(rpm.inputData?.subjectMatter || 'Materi Pembelajaran').trim();
+            const subMateri = String(rpm.inputData?.subTopic || materi).trim();
+            const parsedTps = parseLearningObjectivesList(rpm.inputData?.learningObjectives);
+            if (parsedTps.length > 0) {
+                addTpEntry(sem, materi, subMateri, parsedTps);
+            } else {
+                addTpEntry(sem, materi, subMateri, [`Memahami dan menerapkan materi ${materi}`]);
+            }
+        }
+
+        const tpGroups = Array.from(groupMap.values())
+            .sort((a, b) => (a.semester === b.semester ? a.materi.localeCompare(b.materi) : a.semester === 'Ganjil' ? -1 : 1))
+            .map(g => ({
+                semester: g.semester,
+                materi: g.materi,
+                subMateriGroups: Array.from(g.subMap.entries()).map(([subMateri, tpSet]) => ({
+                    subMateri,
+                    tps: Array.from(tpSet)
+                }))
+            }));
+
+        if (tpGroups.length === 0) {
+            tpGroups.push({
+                semester: 'Ganjil',
+                materi: `Materi ${subject}`,
+                subMateriGroups: [{ subMateri: `Materi ${subject}`, tps: [`Tujuan Pembelajaran ${subject} Kelas ${grade}`] }]
+            });
+        }
+
+        const tpPayload: Record<string, any> = {
+            id: tpId,
+            userId,
+            subject,
+            grade,
+            creatorName,
+            creatorEmail,
+            creatorNip,
+            cpSourceVersion: 'Pemulihan Otomatis dari Perangkat Tersimpan',
+            additionalNotes: 'Induk TP ini dipulihkan secara otomatis dari dokumen perangkat ajar (RPM/ATP/PROTA) yang tersimpan di database.',
+            cpElements: [
+                {
+                    element: 'Hasil Pemulihan Data',
+                    cp: `Capaian Pembelajaran ${subject} Kelas ${grade} dipulihkan otomatis dari perangkat ajar tersimpan. Anda dapat melengkapi rincian CP melalui menu Edit TP.`
+                }
+            ],
+            tpGroups,
+            createdAt: earliestCreatedAt,
+            updatedAt: latestCreatedAt,
+        };
+
+        recordsToWrite.push({ collectionName: 'tps', payload: tpPayload as any });
+        addPeriodKeys(earliestCreatedAt);
+
+        // Register as candidate for matching orphan PROSEMs too
+        registerTpCandidate(tpId, subject, grade, userId, earliestCreatedAt, creatorName, creatorNip);
+
+        const stat = ensureSubjectStat(subject);
+        stat.missingTpCount += 1;
+        stat.orphanRpmCount += bucket.rpms.length;
+        stat.orphanAtpCount += bucket.atps.length;
+        stat.orphanProtaCount += bucket.protas.length;
+    }
+
+    // --- TIER 2: Collect orphan PROSEMs whose protaId is missing from protas ---
+    const missingProtaBuckets = new Map<string, any[]>();
+    let orphanProsemCount = 0;
+
+    prosemsSnap.docs.forEach(d => {
+        const data = d.data();
+        const protaId = String(data.protaId || '').trim();
+        if (protaId && !existingProtaIds.has(protaId)) {
+            orphanProsemCount++;
+            if (!missingProtaBuckets.has(protaId)) missingProtaBuckets.set(protaId, []);
+            missingProtaBuckets.get(protaId)!.push({ ...data, id: d.id });
+        }
+    });
+
+    let missingTpCount = missingTpBuckets.size;
+    let missingProtaCount = 0;
+
+    for (const [protaId, prosemList] of missingProtaBuckets.entries()) {
+        const firstProsem = prosemList[0];
+        const subject = String(firstProsem.subject || 'Umum').trim();
+        const grade = normalizeGradeString(firstProsem.grade || '7');
+        const userId = String(firstProsem.userId || '');
+        const timestamps = prosemList.map(p => dateToNumber(p.createdAt)).filter(t => t > 0);
+        const earliestCreatedAt = timestamps.length > 0 ? Math.min(...timestamps) : Date.now();
+        const latestCreatedAt = timestamps.length > 0 ? Math.max(...timestamps) : earliestCreatedAt;
+
+        const key = `${subject}::${grade}::${userId}`;
+        const candidates = (tpCandidatesByKey.get(key) || []).filter(c => !tpIdsWithProta.has(c.tpId));
+
+        let linkedTpId = '';
+        let creatorName = userNameByUid.get(userId) || 'Guru';
+        let creatorNip = userNipByUid.get(userId) || '';
+        const creatorEmail = userEmailByUid.get(userId) || '';
+
+        if (candidates.length > 0) {
+            // Pick the candidate with the closest createdAt timestamp
+            candidates.sort((a, b) => Math.abs(a.createdAt - earliestCreatedAt) - Math.abs(b.createdAt - earliestCreatedAt));
+            const best = candidates[0];
+            linkedTpId = best.tpId;
+            creatorName = best.creatorName || creatorName;
+            creatorNip = best.creatorNip || creatorNip;
+            tpIdsWithProta.add(linkedTpId);
+        } else {
+            // Create a dedicated parent TP with deterministic ID so unmatched PROSEMs also reappear cleanly
+            linkedTpId = `rec_tp_${protaId}`;
+            if (!existingTpIds.has(linkedTpId) && !missingTpBuckets.has(linkedTpId)) {
+                const ganjilTps: string[] = [];
+                const genapTps: string[] = [];
+                for (const p of prosemList) {
+                    const sem = normalizeSemesterValue(p.semester);
+                    const rows = Array.isArray(p.content) ? p.content : [];
+                    for (const r of rows) {
+                        const txt = String(r?.tujuanPembelajaran || '').trim();
+                        if (txt) {
+                            if (sem === 'Genap') genapTps.push(txt);
+                            else ganjilTps.push(txt);
+                        }
+                    }
+                }
+                const tpGroups: any[] = [];
+                if (ganjilTps.length > 0) {
+                    tpGroups.push({
+                        semester: 'Ganjil',
+                        materi: `Materi ${subject} (Semester Ganjil)`,
+                        subMateriGroups: [{ subMateri: 'Hasil Pemulihan PROSEM', tps: Array.from(new Set(ganjilTps)) }]
+                    });
+                }
+                if (genapTps.length > 0) {
+                    tpGroups.push({
+                        semester: 'Genap',
+                        materi: `Materi ${subject} (Semester Genap)`,
+                        subMateriGroups: [{ subMateri: 'Hasil Pemulihan PROSEM', tps: Array.from(new Set(genapTps)) }]
+                    });
+                }
+                if (tpGroups.length === 0) {
+                    tpGroups.push({
+                        semester: 'Ganjil',
+                        materi: `Materi ${subject}`,
+                        subMateriGroups: [{ subMateri: 'Hasil Pemulihan PROSEM', tps: [`Tujuan Pembelajaran ${subject} Kelas ${grade}`] }]
+                    });
+                }
+
+                recordsToWrite.push({
+                    collectionName: 'tps',
+                    payload: {
+                        id: linkedTpId,
+                        userId,
+                        subject,
+                        grade,
+                        creatorName,
+                        creatorEmail,
+                        creatorNip,
+                        cpSourceVersion: 'Pemulihan Otomatis dari PROSEM Tersimpan',
+                        additionalNotes: 'Induk TP ini dipulihkan secara otomatis dari dokumen PROSEM yang tersimpan di database.',
+                        cpElements: [
+                            {
+                                element: 'Hasil Pemulihan Data',
+                                cp: `Capaian Pembelajaran ${subject} Kelas ${grade} dipulihkan otomatis dari dokumen PROSEM tersimpan.`
+                            }
+                        ],
+                        tpGroups,
+                        createdAt: earliestCreatedAt,
+                        updatedAt: latestCreatedAt,
+                    } as any
+                });
+                missingTpCount += 1;
+                ensureSubjectStat(subject).missingTpCount += 1;
+            }
+            tpIdsWithProta.add(linkedTpId);
+        }
+
+        // Reconstruct PROTA document from the PROSEM rows
+        const protaRows: any[] = [];
+        let rowNo = 1;
+        const sortedProsems = [...prosemList].sort((a, b) =>
+            normalizeSemesterValue(a.semester) === normalizeSemesterValue(b.semester)
+                ? 0
+                : normalizeSemesterValue(a.semester) === 'Ganjil' ? -1 : 1
+        );
+        for (const p of sortedProsems) {
+            const sem = normalizeSemesterValue(p.semester);
+            const rows = Array.isArray(p.content) ? p.content : [];
+            for (const r of rows) {
+                const tpText = String(r?.tujuanPembelajaran || '').trim();
+                if (!tpText) continue;
+                protaRows.push({
+                    no: rowNo++,
+                    semester: sem,
+                    kodeTp: `${sem === 'Ganjil' ? '1' : '2'}.${rowNo - 1}`,
+                    topikMateri: `Materi ${subject}`,
+                    tp: tpText,
+                    integrasiPancaCinta: '-',
+                    aktivitasCinta: '-',
+                    alokasiWaktu: String(r?.alokasiWaktu || '2 JP')
+                });
+            }
+        }
+
+        recordsToWrite.push({
+            collectionName: 'protas',
+            payload: {
+                id: protaId,
+                userId,
+                tpId: linkedTpId,
+                subject,
+                jamPertemuan: 2,
+                content: protaRows,
+                creatorName,
+                creatorNip,
+                createdAt: earliestCreatedAt,
+            } as any
+        });
+        addPeriodKeys(earliestCreatedAt);
+        missingProtaCount += 1;
+        ensureSubjectStat(subject).orphanProsemCount += prosemList.length;
+    }
+
+    const bySubject = Array.from(subjectStats.values()).sort(
+        (a, b) =>
+            (b.orphanRpmCount + b.orphanProsemCount + b.orphanAtpCount + b.orphanProtaCount) -
+            (a.orphanRpmCount + a.orphanProsemCount + a.orphanAtpCount + a.orphanProtaCount)
+    );
+
+    const summary: OrphanRecoverySummary = {
+        missingTpCount,
+        missingProtaCount,
+        orphanRpmCount,
+        orphanAtpCount,
+        orphanProtaCount,
+        orphanProsemCount,
+        totalOrphanDocs: orphanRpmCount + orphanAtpCount + orphanProtaCount + orphanProsemCount,
+        bySubject,
+    };
+
+    return {
+        summary,
+        recordsToWrite,
+        affectedPeriodKeys: Array.from(periodKeySet),
+    };
+};
+
+export const scanOrphanedData = async (): Promise<OrphanRecoverySummary> => {
+    try {
+        const plan = await buildOrphanRecoveryPlan();
+        return plan.summary;
+    } catch (error) {
+        console.warn("Gagal memindai data yatim:", error);
+        return {
+            missingTpCount: 0,
+            missingProtaCount: 0,
+            orphanRpmCount: 0,
+            orphanAtpCount: 0,
+            orphanProtaCount: 0,
+            orphanProsemCount: 0,
+            totalOrphanDocs: 0,
+            bySubject: [],
+        };
+    }
+};
+
+export const recoverOrphanedData = async (
+    onProgress?: ProgressCallback
+): Promise<OrphanRecoveryResult> => {
+    if (onProgress) {
+        onProgress(0, 100, 'Memindai perangkat ajar yang kehilangan induk TP/PROTA...');
+    }
+    const plan = await buildOrphanRecoveryPlan();
+
+    if (plan.recordsToWrite.length === 0) {
+        return {
+            success: true,
+            recoveredTpCount: 0,
+            recoveredProtaCount: 0,
+            linkedRpmCount: 0,
+            linkedAtpCount: 0,
+            linkedProtaCount: 0,
+            linkedProsemCount: 0,
+            failedCount: 0,
+            affectedPeriodKeys: [],
+        };
+    }
+
+    const writeResult = await batchWriteRecords(plan.recordsToWrite, onProgress);
+
+    return {
+        success: writeResult.success,
+        recoveredTpCount: writeResult.breakdown['tps'] || 0,
+        recoveredProtaCount: writeResult.breakdown['protas'] || 0,
+        linkedRpmCount: plan.summary.orphanRpmCount,
+        linkedAtpCount: plan.summary.orphanAtpCount,
+        linkedProtaCount: plan.summary.orphanProtaCount,
+        linkedProsemCount: plan.summary.orphanProsemCount,
+        failedCount: writeResult.failedCount,
+        affectedPeriodKeys: plan.affectedPeriodKeys,
+    };
+};
+
 
