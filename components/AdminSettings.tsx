@@ -338,14 +338,14 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                     if (result.success) {
                         // Remove from restoredPeriods since admin explicitly archived this period again
                         const nextRestored = (settings.restoredPeriods || []).filter(
-                            p => p !== periodKey && p !== `${interval}_${periodKey}`
+                            p => p !== periodKey && p !== `${interval}_${periodKey}` && !p.startsWith(`daily_${periodKey}-`)
                         );
                         setSettings(prev => ({ ...prev, restoredPeriods: nextRestored }));
                         await saveAdminSettings({ restoredPeriods: nextRestored });
 
                         setBackupMessage({
                             type: 'success',
-                            text: `Berhasil mencadangkan ${result.backupsCreated} arsip dan mengosongkan ${result.archivedRecordsCount} data dari database aktif periode ${periodKey}!`
+                            text: `Berhasil memindahkan ${result.archivedRecordsCount} data periode ${periodKey} dari database aktif ke arsip cadangan!`
                         });
                         await loadBackupData(interval);
                         if (onDataChanged) onDataChanged();
@@ -367,35 +367,51 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
     const handleRestoreBackup = async (backup: BackupItem) => {
         if (!showConfirm || isProcessingBackup) return;
         showConfirm(
-            '🔄 Pulihkan Data dari Cadangan',
-            `Apakah Anda yakin ingin mengimpor/memulihkan seluruh ${backup.recordsCount} data dari arsip periode "${backup.key}" kembali ke database aktif? Semua perangkat ajar akan digabung secara aman ke database aktif tanpa duplikasi atau kres.`,
+            '🔄 Pindahkan Arsip ke Database Aktif',
+            `Apakah Anda yakin ingin memindahkan seluruh ${backup.recordsCount} data dari arsip periode "${backup.key}" kembali ke database aktif? Setelah berhasil dipulihkan tanpa error, data akan beralih penuh ke database aktif dan arsip periode ini dihapus dari galeri cadangan.`,
             async () => {
                 setLoadingBackups(true);
                 setIsProcessingBackup(true);
-                setBackupProgress({ current: 0, total: backup.recordsCount || 100, text: `Memulai pemulihan arsip ${backup.key}...` });
+                setBackupProgress({ current: 0, total: backup.recordsCount || 100, text: `Memulai pemindahan arsip ${backup.key} ke database aktif...` });
                 setBackupMessage(null);
                 try {
                     const result = await restoreBackup(backup.dataJson, (current, total, text) => {
-                        setBackupProgress({ current, total, text: text || `Memulihkan ${current} / ${total} data...` });
+                        setBackupProgress({ current, total, text: text || `Memindahkan ${current} / ${total} data...` });
                     });
                     if (result.success) {
                         // Mark this period as restored so auto-backup won't immediately re-archive it
                         const periodTag = `${backup.type}_${backup.key}`;
                         const existingRestored = settings.restoredPeriods || [];
-                        if (!existingRestored.includes(periodTag)) {
-                            const updatedRestored = [...existingRestored, periodTag];
+                        if (!existingRestored.includes(periodTag) || !existingRestored.includes(backup.key)) {
+                            const updatedRestored = Array.from(new Set([...existingRestored, periodTag, backup.key]));
                             setSettings(prev => ({ ...prev, restoredPeriods: updatedRestored }));
                             await saveAdminSettings({ restoredPeriods: updatedRestored });
+                        }
+
+                        // Only remove the archive document after 100% of records were safely restored
+                        let archiveCleared = false;
+                        if (result.failedCount === 0 && backup.id) {
+                            setBackupProgress({
+                                current: backup.recordsCount || 100,
+                                total: backup.recordsCount || 100,
+                                text: `Menyelesaikan pemindahan arsip ${backup.key}...`
+                            });
+                            await deleteBackup(backup.id);
+                            archiveCleared = true;
                         }
 
                         const breakdownStr = Object.entries(result.breakdown)
                             .map(([col, cnt]) => `${col.toUpperCase()}: ${cnt}`)
                             .join(', ');
-                        const failedNote = result.failedCount > 0 ? ` (${result.failedCount} gagal)` : '';
+                        const statusNote = result.failedCount > 0
+                            ? ` (${result.failedCount} gagal — arsip tetap dipertahankan demi keamanan)`
+                            : archiveCleared
+                                ? ' dan arsip telah dialihkan dari galeri cadangan'
+                                : '';
 
                         setBackupMessage({
                             type: 'success',
-                            text: `Berhasil memulihkan ${result.restoredCount} data ke database aktif${failedNote}${breakdownStr ? ` — ${breakdownStr}` : ''}!`
+                            text: `Berhasil memindahkan ${result.restoredCount} data ke database aktif${statusNote}${breakdownStr ? ` — ${breakdownStr}` : ''}!`
                         });
                         await loadBackupData(settings.autoBackupInterval || 'monthly');
                         if (onDataChanged) onDataChanged();
@@ -404,7 +420,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                 } catch (err: any) {
                     setBackupMessage({
                         type: 'error',
-                        text: 'Gagal memulihkan cadangan: ' + (err.message || String(err))
+                        text: 'Gagal memindahkan arsip: ' + (err.message || String(err))
                     });
                 } finally {
                     setLoadingBackups(false);
@@ -419,18 +435,20 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
         if (!showConfirm || isProcessingBackup || backups.length === 0) return;
         const totalRecords = backups.reduce((sum, b) => sum + b.recordsCount, 0);
         showConfirm(
-            '🔄 Pulihkan Semua Arsip Cadangan',
-            `Apakah Anda yakin ingin memulihkan SEMUA ${backups.length} arsip (total ~${totalRecords} data) kembali ke database aktif sekaligus? Seluruh data akan digabung tanpa duplikasi dan langsung tampil di aplikasi.`,
+            '🔄 Pindahkan Semua Arsip ke Database Aktif',
+            `Apakah Anda yakin ingin memindahkan SEMUA ${backups.length} arsip (total ~${totalRecords} data) kembali ke database aktif sekaligus? Setelah seluruh data berhasil dipulihkan tanpa error, semua arsip akan beralih ke database aktif dan galeri arsip akan dikosongkan.`,
             async () => {
                 setLoadingBackups(true);
                 setIsProcessingBackup(true);
-                setBackupProgress({ current: 0, total: totalRecords || 100, text: 'Menggabungkan semua arsip untuk dipulihkan...' });
+                setBackupProgress({ current: 0, total: totalRecords || 100, text: 'Menggabungkan semua arsip untuk dipindahkan ke database aktif...' });
                 setBackupMessage(null);
                 try {
                     const combinedRecords: any[] = [];
                     const periodTags: string[] = [];
+                    const backupIdsToRemove: string[] = [];
                     for (const b of backups) {
-                        periodTags.push(`${b.type}_${b.key}`);
+                        periodTags.push(`${b.type}_${b.key}`, b.key);
+                        if (b.id) backupIdsToRemove.push(b.id);
                         try {
                             const parsed = JSON.parse(b.dataJson);
                             if (Array.isArray(parsed)) {
@@ -442,7 +460,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                     }
 
                     const result = await restoreBackup(JSON.stringify(combinedRecords), (current, total, text) => {
-                        setBackupProgress({ current, total, text: text || `Memulihkan ${current} / ${total} data...` });
+                        setBackupProgress({ current, total, text: text || `Memindahkan ${current} / ${total} data...` });
                     });
 
                     if (result.success) {
@@ -450,14 +468,30 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                         setSettings(prev => ({ ...prev, restoredPeriods: mergedRestored }));
                         await saveAdminSettings({ restoredPeriods: mergedRestored });
 
+                        // Only remove all archive docs after 100% of records were safely written to active DB
+                        let archivesCleared = false;
+                        if (result.failedCount === 0 && backupIdsToRemove.length > 0) {
+                            setBackupProgress({
+                                current: result.restoredCount || 100,
+                                total: result.restoredCount || 100,
+                                text: 'Mengosongkan galeri arsip setelah seluruh data beralih ke database aktif...'
+                            });
+                            await deleteBackup(backupIdsToRemove.join(','));
+                            archivesCleared = true;
+                        }
+
                         const breakdownStr = Object.entries(result.breakdown)
                             .map(([col, cnt]) => `${col.toUpperCase()}: ${cnt}`)
                             .join(', ');
-                        const failedNote = result.failedCount > 0 ? ` (${result.failedCount} gagal)` : '';
+                        const statusNote = result.failedCount > 0
+                            ? ` (${result.failedCount} gagal — arsip tetap dipertahankan demi keamanan)`
+                            : archivesCleared
+                                ? ' dan galeri arsip telah dikosongkan'
+                                : '';
 
                         setBackupMessage({
                             type: 'success',
-                            text: `Berhasil memulihkan seluruh arsip (${result.restoredCount} data unik)${failedNote}${breakdownStr ? ` — ${breakdownStr}` : ''}!`
+                            text: `Berhasil memindahkan seluruh arsip (${result.restoredCount} data unik) ke database aktif${statusNote}${breakdownStr ? ` — ${breakdownStr}` : ''}!`
                         });
                         await loadBackupData(settings.autoBackupInterval || 'monthly');
                         if (onDataChanged) onDataChanged();
@@ -466,7 +500,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                 } catch (err: any) {
                     setBackupMessage({
                         type: 'error',
-                        text: 'Gagal memulihkan seluruh arsip: ' + (err.message || String(err))
+                        text: 'Gagal memindahkan seluruh arsip: ' + (err.message || String(err))
                     });
                 } finally {
                     setLoadingBackups(false);
@@ -529,7 +563,8 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
 
         const targetParts: string[] = [];
         if (orphanSummary.missingTpCount > 0) targetParts.push(`${orphanSummary.missingTpCount} induk TP`);
-        if (orphanSummary.missingProtaCount > 0) targetParts.push(`${orphanSummary.missingProtaCount} induk PROTA`);
+        if (orphanSummary.missingAtpCount > 0) targetParts.push(`${orphanSummary.missingAtpCount} ATP`);
+        if (orphanSummary.missingProtaCount > 0) targetParts.push(`${orphanSummary.missingProtaCount} PROTA`);
 
         const linkedParts: string[] = [];
         if (orphanSummary.orphanRpmCount > 0) linkedParts.push(`${orphanSummary.orphanRpmCount} RPM`);
@@ -537,21 +572,25 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
         if (orphanSummary.orphanAtpCount > 0) linkedParts.push(`${orphanSummary.orphanAtpCount} ATP`);
         if (orphanSummary.orphanProtaCount > 0) linkedParts.push(`${orphanSummary.orphanProtaCount} PROTA`);
 
+        const linkedNote = linkedParts.length > 0
+            ? ` agar ${linkedParts.join(', ')} yang tersimpan di database kembali terhubung dan tampil`
+            : ' dari data RPM/PROSEM yang sudah tersimpan sehingga menu ATP, PROTA, RPE, PROSEM, dan KKTP langsung terbuka dan terisi';
+
         showConfirm(
-            '🛠️ Pulihkan Induk TP & Relasi Perangkat',
-            `Sistem akan merekonstruksi ${targetParts.join(' dan ')} agar ${linkedParts.join(', ')} yang tersimpan di database kembali muncul di daftar mata pelajaran. Data TP/PROTA yang sudah ada tidak akan ditimpa. Lanjutkan?`,
+            '🛠️ Pulihkan Perangkat TP, ATP & PROTA',
+            `Sistem akan merekonstruksi ${targetParts.join(', ')}${linkedNote}. Data yang sudah ada tidak akan ditimpa. Lanjutkan?`,
             async () => {
                 setLoadingBackups(true);
                 setIsProcessingBackup(true);
                 setBackupProgress({
                     current: 0,
-                    total: orphanSummary.missingTpCount + orphanSummary.missingProtaCount || 100,
-                    text: 'Memulai pemulihan induk TP & relasi perangkat...'
+                    total: orphanSummary.missingTpCount + orphanSummary.missingAtpCount + orphanSummary.missingProtaCount || 100,
+                    text: 'Memulai pemulihan perangkat TP, ATP & PROTA...'
                 });
                 setBackupMessage(null);
                 try {
                     const result = await recoverOrphanedData((current, total, text) => {
-                        setBackupProgress({ current, total, text: text || `Memulihkan ${current} / ${total} induk...` });
+                        setBackupProgress({ current, total, text: text || `Memulihkan ${current} / ${total} perangkat...` });
                     });
 
                     if (result.success) {
@@ -565,8 +604,9 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
 
                         const createdStr = [
                             result.recoveredTpCount > 0 ? `${result.recoveredTpCount} TP` : '',
+                            result.recoveredAtpCount > 0 ? `${result.recoveredAtpCount} ATP` : '',
                             result.recoveredProtaCount > 0 ? `${result.recoveredProtaCount} PROTA` : '',
-                        ].filter(Boolean).join(' & ');
+                        ].filter(Boolean).join(', ');
 
                         const reconnectedStr = [
                             result.linkedRpmCount > 0 ? `${result.linkedRpmCount} RPM` : '',
@@ -579,7 +619,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
 
                         setBackupMessage({
                             type: 'success',
-                            text: `Pemulihan selesai! Berhasil membangun kembali ${createdStr}${failedNote} dan menghubungkan kembali ${reconnectedStr} ke daftar mata pelajaran.`
+                            text: `Pemulihan selesai! Berhasil membangun kembali ${createdStr}${failedNote}${reconnectedStr ? ` dan menghubungkan ${reconnectedStr}` : ''}.`
                         });
                         setShowOrphanDetail(false);
                         await loadBackupData(settings.autoBackupInterval || 'monthly');
@@ -589,7 +629,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                 } catch (err: any) {
                     setBackupMessage({
                         type: 'error',
-                        text: 'Gagal memulihkan induk TP: ' + (err.message || String(err))
+                        text: 'Gagal memulihkan perangkat: ' + (err.message || String(err))
                     });
                 } finally {
                     setLoadingBackups(false);
@@ -1396,7 +1436,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                         </div>
                     </div>
 
-                    {/* SECTION: Pemulihan Induk TP & Integritas Relasi Data */}
+                    {/* SECTION: Pemulihan Perangkat TP, ATP & PROTA */}
                     {orphanSummary && orphanSummary.totalOrphanDocs > 0 ? (
                         <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-5 space-y-4">
                             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -1404,25 +1444,23 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                                     <div className="flex items-center gap-2">
                                         <span className="w-2 h-2 rounded-full bg-amber-500"></span>
                                         <h3 className="text-sm font-bold text-amber-950">
-                                            Pemulihan Perangkat Tanpa Induk TP ({orphanSummary.totalOrphanDocs} dokumen terdeteksi)
+                                            Pemulihan Perangkat Hilang ({[
+                                                orphanSummary.missingTpCount > 0 ? `${orphanSummary.missingTpCount} TP` : '',
+                                                orphanSummary.missingAtpCount > 0 ? `${orphanSummary.missingAtpCount} ATP` : '',
+                                                orphanSummary.missingProtaCount > 0 ? `${orphanSummary.missingProtaCount} PROTA` : '',
+                                            ].filter(Boolean).join(', ')})
                                         </h3>
                                     </div>
                                     <p className="text-xs text-amber-900/80 leading-relaxed">
-                                        Ditemukan{' '}
+                                        Sistem mendeteksi perangkat yang belum lengkap (seperti ATP/PROTA yang masih kosong/terkunci meski RPM atau PROSEM sudah tersimpan). Sistem dapat merekonstruksi{' '}
                                         <strong>
                                             {[
-                                                orphanSummary.orphanRpmCount > 0 ? `${orphanSummary.orphanRpmCount} RPM` : '',
-                                                orphanSummary.orphanProsemCount > 0 ? `${orphanSummary.orphanProsemCount} PROSEM` : '',
-                                                orphanSummary.orphanAtpCount > 0 ? `${orphanSummary.orphanAtpCount} ATP` : '',
-                                                orphanSummary.orphanProtaCount > 0 ? `${orphanSummary.orphanProtaCount} PROTA` : '',
+                                                orphanSummary.missingTpCount > 0 ? `${orphanSummary.missingTpCount} induk TP` : '',
+                                                orphanSummary.missingAtpCount > 0 ? `${orphanSummary.missingAtpCount} ATP` : '',
+                                                orphanSummary.missingProtaCount > 0 ? `${orphanSummary.missingProtaCount} PROTA` : '',
                                             ].filter(Boolean).join(', ')}
                                         </strong>{' '}
-                                        yang tersimpan di database namun belum tampil di halaman mapel karena induk TP/PROTA-nya hilang. Sistem dapat merekonstruksi{' '}
-                                        <strong>
-                                            {orphanSummary.missingTpCount} induk TP
-                                            {orphanSummary.missingProtaCount > 0 ? ` & ${orphanSummary.missingProtaCount} PROTA` : ''}
-                                        </strong>{' '}
-                                        secara otomatis tanpa menimpa data yang sudah ada.
+                                        secara otomatis dari data RPM &amp; PROSEM tersimpan tanpa menimpa data yang sudah ada.
                                     </p>
                                 </div>
                                 <div className="flex items-center gap-2 shrink-0">
@@ -1440,7 +1478,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                                         onClick={handleRecoverOrphanedData}
                                         className="px-4 py-2 bg-teal-600 hover:bg-teal-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold rounded-lg text-xs shadow-sm transition whitespace-nowrap"
                                     >
-                                        Pulihkan Induk TP
+                                        Pulihkan Sekarang
                                     </button>
                                 </div>
                             </div>
@@ -1456,13 +1494,11 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                                                 <span className="font-semibold text-slate-700 truncate" title={item.subject}>
                                                     {item.subject}
                                                 </span>
-                                                <span className="text-[11px] text-slate-500 whitespace-nowrap shrink-0">
-                                                    <strong className="text-teal-700">+{item.missingTpCount} TP</strong>
-                                                    {' · '}
+                                                <span className="text-[11px] text-teal-700 font-semibold whitespace-nowrap shrink-0">
                                                     {[
-                                                        item.orphanRpmCount > 0 ? `${item.orphanRpmCount} RPM` : '',
-                                                        item.orphanProsemCount > 0 ? `${item.orphanProsemCount} PROSEM` : '',
-                                                        item.orphanAtpCount > 0 ? `${item.orphanAtpCount} ATP` : '',
+                                                        item.missingTpCount > 0 ? `+${item.missingTpCount} TP` : '',
+                                                        item.missingAtpCount > 0 ? `+${item.missingAtpCount} ATP` : '',
+                                                        item.missingProtaCount > 0 ? `+${item.missingProtaCount} PROTA` : '',
                                                     ].filter(Boolean).join(', ')}
                                                 </span>
                                             </div>
@@ -1476,7 +1512,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                             <div className="flex items-center gap-2 text-xs text-slate-600">
                                 <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
                                 <span>
-                                    <strong className="text-slate-700">Integritas Relasi Data:</strong> Seluruh perangkat ajar (RPM, ATP, PROTA, PROSEM) sudah terhubung ke induk TP.
+                                    <strong className="text-slate-700">Integritas Relasi Data:</strong> Seluruh perangkat ajar (TP, ATP, PROTA, PROSEM, RPM) sudah terhubung lengkap.
                                 </span>
                             </div>
                             <button
@@ -1656,10 +1692,10 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                                         <span>📦 Galeri Koleksi Arsip Cadangan (Firestore)</span>
                                     </h4>
                                     <p className="text-xs text-slate-500">
-                                        Semua data yang telah dibackup dan diarsipkan. Anda dapat memulihkannya kapan saja tanpa duplikasi atau kres data.
+                                        Semua data yang telah dibackup dan diarsipkan. Klik Import untuk memindahkan kembali data dari arsip ke database aktif tanpa duplikasi.
                                     </p>
                                 </div>
-                                {backups.length > 1 && (
+                                {backups.length > 0 && (
                                     <button
                                         type="button"
                                         disabled={isProcessingBackup}

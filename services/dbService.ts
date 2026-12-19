@@ -1982,6 +1982,8 @@ export const getArchivablePeriods = async (interval: 'daily' | 'monthly'): Promi
 export interface OrphanSubjectBreakdown {
     subject: string;
     missingTpCount: number;
+    missingAtpCount: number;
+    missingProtaCount: number;
     orphanRpmCount: number;
     orphanAtpCount: number;
     orphanProtaCount: number;
@@ -1990,6 +1992,7 @@ export interface OrphanSubjectBreakdown {
 
 export interface OrphanRecoverySummary {
     missingTpCount: number;
+    missingAtpCount: number;
     missingProtaCount: number;
     orphanRpmCount: number;
     orphanAtpCount: number;
@@ -2002,6 +2005,7 @@ export interface OrphanRecoverySummary {
 export interface OrphanRecoveryResult {
     success: boolean;
     recoveredTpCount: number;
+    recoveredAtpCount: number;
     recoveredProtaCount: number;
     linkedRpmCount: number;
     linkedAtpCount: number;
@@ -2038,6 +2042,64 @@ const parseLearningObjectivesList = (raw: any): string[] => {
     return Array.from(new Set(lines));
 };
 
+interface ParsedKbcEntry {
+    topikMateri: string;
+    integrasiPancaCinta: string;
+    aktivitasCinta: string;
+}
+
+const parseKbcFromAtpString = (raw: any): ParsedKbcEntry[] => {
+    if (typeof raw !== 'string' || !raw.trim()) return [];
+    const entries: ParsedKbcEntry[] = [];
+    const blocks = raw.split(/(?:^|\n)\s*-\s*Topik\/Materi\s*:\s*/i).slice(1);
+    for (const block of blocks) {
+        const topikMatch = block.match(/^([^\n]+)/);
+        const topikMateri = (topikMatch ? topikMatch[1] : '').trim();
+        const integrasiMatch = block.match(/Integrasi\s+Panca\s+Cinta\s*:\s*([\s\S]*?)(?=Aktivitas\s+Cinta\s*:|$)/i);
+        const aktivitasMatch = block.match(/Aktivitas\s+Cinta\s*:\s*([\s\S]*?)$/i);
+        const integrasiPancaCinta = (integrasiMatch ? integrasiMatch[1] : '-')
+            .trim()
+            .replace(/\s*\n+\s*/g, '; ')
+            .replace(/^[-•]\s*/, '');
+        const aktivitasCinta = (aktivitasMatch ? aktivitasMatch[1] : '-')
+            .trim()
+            .replace(/\s*\n+\s*/g, ' ');
+        if (topikMateri) {
+            entries.push({
+                topikMateri,
+                integrasiPancaCinta: integrasiPancaCinta || '-',
+                aktivitasCinta: aktivitasCinta || '-',
+            });
+        }
+    }
+    return entries;
+};
+
+const deriveTpFromKbcEntry = (entry: ParsedKbcEntry): string => {
+    const act = (entry.aktivitasCinta || '').trim();
+    if (act && act !== '-') {
+        const firstSentence = act.split(/(?<=[.!?])\s+/)[0].replace(/[.!?]+$/, '').trim();
+        if (firstSentence.length >= 12) {
+            const lowerFirst = firstSentence.charAt(0).toLowerCase() + firstSentence.slice(1);
+            return `Peserta didik mampu ${lowerFirst}.`;
+        }
+    }
+    return `Peserta didik mampu memahami dan menerapkan konsep ${entry.topikMateri}.`;
+};
+
+const topicsRoughlyMatch = (a: string, b: string): boolean => {
+    const clean = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    const na = clean(a);
+    const nb = clean(b);
+    if (!na || !nb) return false;
+    if (na === nb || na.includes(nb) || nb.includes(na)) return true;
+    const wordsA = na.split(' ').filter(w => w.length > 3);
+    const wordsB = new Set(nb.split(' ').filter(w => w.length > 3));
+    if (wordsA.length === 0 || wordsB.size === 0) return false;
+    const overlap = wordsA.filter(w => wordsB.has(w)).length;
+    return overlap >= Math.min(2, wordsA.length);
+};
+
 interface InternalOrphanPlan {
     summary: OrphanRecoverySummary;
     recordsToWrite: ArchiveRecord[];
@@ -2054,8 +2116,12 @@ const buildOrphanRecoveryPlan = async (): Promise<InternalOrphanPlan> => {
     ]);
 
     const existingTpIds = new Set<string>();
+    const existingTpMap = new Map<string, any>();
+    const existingAtpByTpId = new Map<string, any[]>();
     const existingProtaIds = new Set<string>();
+    const existingProtaByTpId = new Map<string, any[]>();
     const tpIdsWithProta = new Set<string>();
+    const rpmsByTpId = new Map<string, any[]>();
 
     // Lookup maps to enrich creator metadata and match PROSEMs safely
     const userNameByUid = new Map<string, string>();
@@ -2081,8 +2147,9 @@ const buildOrphanRecoveryPlan = async (): Promise<InternalOrphanPlan> => {
     };
 
     tpsSnap.docs.forEach(d => {
-        const data = d.data();
+        const data: Record<string, any> = { ...d.data(), id: d.id };
         existingTpIds.add(d.id);
+        existingTpMap.set(d.id, data);
         registerUserMeta(data.userId, data.creatorName, data.creatorEmail, data.creatorNip);
         registerTpCandidate(
             d.id,
@@ -2096,19 +2163,34 @@ const buildOrphanRecoveryPlan = async (): Promise<InternalOrphanPlan> => {
     });
 
     atpsSnap.docs.forEach(d => {
-        const data = d.data();
+        const data: Record<string, any> = { ...d.data(), id: d.id };
+        const tpId = String(data.tpId || '').trim();
+        if (tpId) {
+            if (!existingAtpByTpId.has(tpId)) existingAtpByTpId.set(tpId, []);
+            existingAtpByTpId.get(tpId)!.push(data);
+        }
         registerUserMeta(data.userId, data.creatorName, data.creatorEmail, data.creatorNip);
     });
 
     protasSnap.docs.forEach(d => {
-        const data = d.data();
+        const data: Record<string, any> = { ...d.data(), id: d.id };
         existingProtaIds.add(d.id);
-        if (data.tpId) tpIdsWithProta.add(data.tpId);
+        const tpId = String(data.tpId || '').trim();
+        if (tpId) {
+            tpIdsWithProta.add(tpId);
+            if (!existingProtaByTpId.has(tpId)) existingProtaByTpId.set(tpId, []);
+            existingProtaByTpId.get(tpId)!.push(data);
+        }
         registerUserMeta(data.userId, data.creatorName, undefined, data.creatorNip);
     });
 
     rpmsSnap.docs.forEach(d => {
-        const data = d.data();
+        const data: Record<string, any> = { ...d.data(), id: d.id };
+        const tpId = String(data.tpId || '').trim();
+        if (tpId) {
+            if (!rpmsByTpId.has(tpId)) rpmsByTpId.set(tpId, []);
+            rpmsByTpId.get(tpId)!.push(data);
+        }
         registerUserMeta(
             data.userId,
             data.creatorName || data.inputData?.teacherName,
@@ -2170,6 +2252,8 @@ const buildOrphanRecoveryPlan = async (): Promise<InternalOrphanPlan> => {
             subjectStats.set(key, {
                 subject: key,
                 missingTpCount: 0,
+                missingAtpCount: 0,
+                missingProtaCount: 0,
                 orphanRpmCount: 0,
                 orphanAtpCount: 0,
                 orphanProtaCount: 0,
@@ -2188,6 +2272,10 @@ const buildOrphanRecoveryPlan = async (): Promise<InternalOrphanPlan> => {
         periodKeySet.add(monthly);
         periodKeySet.add(`daily_${daily}`);
     };
+
+    // Track all TPs (existing + newly reconstructed) for Tier 3 ATP/PROTA reconstruction
+    const effectiveTpMap = new Map<string, any>(existingTpMap);
+    const effectiveProtaByTpId = new Map<string, any[]>(existingProtaByTpId);
 
     // Build reconstructed TPData for each missing tpId bucket
     for (const [tpId, bucket] of missingTpBuckets.entries()) {
@@ -2231,7 +2319,6 @@ const buildOrphanRecoveryPlan = async (): Promise<InternalOrphanPlan> => {
         const earliestCreatedAt = timestamps.length > 0 ? Math.min(...timestamps) : Date.now();
         const latestCreatedAt = timestamps.length > 0 ? Math.max(...timestamps) : earliestCreatedAt;
 
-        // Reconstruct tpGroups from ATP/PROTA rows and RPM inputData
         const groupMap = new Map<string, { semester: 'Ganjil' | 'Genap'; materi: string; subMap: Map<string, Set<string>> }>();
         const addTpEntry = (semester: 'Ganjil' | 'Genap', materiRaw: string, subMateriRaw: string, tpTexts: string[]) => {
             const materi = (materiRaw || 'Materi Pembelajaran').trim();
@@ -2327,9 +2414,9 @@ const buildOrphanRecoveryPlan = async (): Promise<InternalOrphanPlan> => {
         };
 
         recordsToWrite.push({ collectionName: 'tps', payload: tpPayload as any });
+        effectiveTpMap.set(tpId, tpPayload);
         addPeriodKeys(earliestCreatedAt);
 
-        // Register as candidate for matching orphan PROSEMs too
         registerTpCandidate(tpId, subject, grade, userId, earliestCreatedAt, creatorName, creatorNip);
 
         const stat = ensureSubjectStat(subject);
@@ -2374,7 +2461,6 @@ const buildOrphanRecoveryPlan = async (): Promise<InternalOrphanPlan> => {
         const creatorEmail = userEmailByUid.get(userId) || '';
 
         if (candidates.length > 0) {
-            // Pick the candidate with the closest createdAt timestamp
             candidates.sort((a, b) => Math.abs(a.createdAt - earliestCreatedAt) - Math.abs(b.createdAt - earliestCreatedAt));
             const best = candidates[0];
             linkedTpId = best.tpId;
@@ -2382,7 +2468,6 @@ const buildOrphanRecoveryPlan = async (): Promise<InternalOrphanPlan> => {
             creatorNip = best.creatorNip || creatorNip;
             tpIdsWithProta.add(linkedTpId);
         } else {
-            // Create a dedicated parent TP with deterministic ID so unmatched PROSEMs also reappear cleanly
             linkedTpId = `rec_tp_${protaId}`;
             if (!existingTpIds.has(linkedTpId) && !missingTpBuckets.has(linkedTpId)) {
                 const ganjilTps: string[] = [];
@@ -2421,36 +2506,34 @@ const buildOrphanRecoveryPlan = async (): Promise<InternalOrphanPlan> => {
                     });
                 }
 
-                recordsToWrite.push({
-                    collectionName: 'tps',
-                    payload: {
-                        id: linkedTpId,
-                        userId,
-                        subject,
-                        grade,
-                        creatorName,
-                        creatorEmail,
-                        creatorNip,
-                        cpSourceVersion: 'Pemulihan Otomatis dari PROSEM Tersimpan',
-                        additionalNotes: 'Induk TP ini dipulihkan secara otomatis dari dokumen PROSEM yang tersimpan di database.',
-                        cpElements: [
-                            {
-                                element: 'Hasil Pemulihan Data',
-                                cp: `Capaian Pembelajaran ${subject} Kelas ${grade} dipulihkan otomatis dari dokumen PROSEM tersimpan.`
-                            }
-                        ],
-                        tpGroups,
-                        createdAt: earliestCreatedAt,
-                        updatedAt: latestCreatedAt,
-                    } as any
-                });
+                const tpPayload = {
+                    id: linkedTpId,
+                    userId,
+                    subject,
+                    grade,
+                    creatorName,
+                    creatorEmail,
+                    creatorNip,
+                    cpSourceVersion: 'Pemulihan Otomatis dari PROSEM Tersimpan',
+                    additionalNotes: 'Induk TP ini dipulihkan secara otomatis dari dokumen PROSEM yang tersimpan di database.',
+                    cpElements: [
+                        {
+                            element: 'Hasil Pemulihan Data',
+                            cp: `Capaian Pembelajaran ${subject} Kelas ${grade} dipulihkan otomatis dari dokumen PROSEM tersimpan.`
+                        }
+                    ],
+                    tpGroups,
+                    createdAt: earliestCreatedAt,
+                    updatedAt: latestCreatedAt,
+                };
+                recordsToWrite.push({ collectionName: 'tps', payload: tpPayload as any });
+                effectiveTpMap.set(linkedTpId, tpPayload);
                 missingTpCount += 1;
                 ensureSubjectStat(subject).missingTpCount += 1;
             }
             tpIdsWithProta.add(linkedTpId);
         }
 
-        // Reconstruct PROTA document from the PROSEM rows
         const protaRows: any[] = [];
         let rowNo = 1;
         const sortedProsems = [...prosemList].sort((a, b) =>
@@ -2477,39 +2560,279 @@ const buildOrphanRecoveryPlan = async (): Promise<InternalOrphanPlan> => {
             }
         }
 
-        recordsToWrite.push({
-            collectionName: 'protas',
-            payload: {
-                id: protaId,
-                userId,
-                tpId: linkedTpId,
-                subject,
-                jamPertemuan: 2,
-                content: protaRows,
-                creatorName,
-                creatorNip,
-                createdAt: earliestCreatedAt,
-            } as any
-        });
+        const protaPayload = {
+            id: protaId,
+            userId,
+            tpId: linkedTpId,
+            subject,
+            jamPertemuan: 2,
+            content: protaRows,
+            creatorName,
+            creatorNip,
+            createdAt: earliestCreatedAt,
+        };
+        recordsToWrite.push({ collectionName: 'protas', payload: protaPayload as any });
+        if (!effectiveProtaByTpId.has(linkedTpId)) effectiveProtaByTpId.set(linkedTpId, []);
+        effectiveProtaByTpId.get(linkedTpId)!.push(protaPayload);
         addPeriodKeys(earliestCreatedAt);
         missingProtaCount += 1;
-        ensureSubjectStat(subject).orphanProsemCount += prosemList.length;
+        const st = ensureSubjectStat(subject);
+        st.missingProtaCount += 1;
+        st.orphanProsemCount += prosemList.length;
+    }
+
+    // --- TIER 3: Reconstruct missing ATP & PROTA for TPs that have RPMs or PROTAs without ATP ---
+    let missingAtpCount = 0;
+
+    for (const [tpId, tpDoc] of effectiveTpMap.entries()) {
+        const tpRpms = rpmsByTpId.get(tpId) || [];
+        const tpProtas = effectiveProtaByTpId.get(tpId) || [];
+        const hasAtp = existingAtpByTpId.has(tpId);
+        const hasProta = tpProtas.length > 0;
+
+        // Only reconstruct ATP/PROTA when this TP actually has dependent RPM/PROTA devices
+        if (tpRpms.length === 0 && tpProtas.length === 0) continue;
+        if (hasAtp && hasProta) continue;
+
+        const subject = String(tpDoc.subject || 'Umum').trim();
+        const grade = normalizeGradeString(tpDoc.grade || '7');
+        const userId = String(tpDoc.userId || '');
+        const creatorName = String(tpDoc.creatorName || userNameByUid.get(userId) || 'Guru').trim();
+        const creatorEmail = String(tpDoc.creatorEmail || userEmailByUid.get(userId) || '').trim();
+        const creatorNip = String(tpDoc.creatorNip || userNipByUid.get(userId) || '').trim();
+        const createdAt = dateToNumber(tpDoc.createdAt) || Date.now();
+
+        // Parse the richest kbcPancaCintaFromATP embedded inside this TP's RPMs (contains full original ATP rows!)
+        const longestKbc = tpRpms
+            .map(r => String(r.inputData?.kbcPancaCintaFromATP || ''))
+            .sort((a, b) => b.length - a.length)[0] || '';
+        const kbcEntries = parseKbcFromAtpString(longestKbc);
+
+        // Build RPM objective lookup per topic for accurate TP matching
+        const rpmTopicQueues: { topic: string; semester: 'Ganjil' | 'Genap'; tps: string[] }[] = [];
+        for (const r of tpRpms) {
+            const topic = String(r.inputData?.subjectMatter || '').trim();
+            const sem = normalizeSemesterValue(r.semester || r.inputData?.semester);
+            const tps = parseLearningObjectivesList(r.inputData?.learningObjectives);
+            if (topic && tps.length > 0) {
+                const existingQueue = rpmTopicQueues.find(q => q.topic.toLowerCase() === topic.toLowerCase());
+                if (existingQueue) {
+                    for (const t of tps) {
+                        if (!existingQueue.tps.includes(t)) existingQueue.tps.push(t);
+                    }
+                } else {
+                    rpmTopicQueues.push({ topic, semester: sem, tps: [...tps] });
+                }
+            }
+        }
+
+        let builtAtpRows: any[] = [];
+
+        if (!hasAtp) {
+            const primaryProta = tpProtas[0];
+            if (primaryProta && Array.isArray(primaryProta.content) && primaryProta.content.length > 0) {
+                // Reconstruct ATP from existing PROTA rows, enriched with KBC Panca Cinta entries if present
+                builtAtpRows = primaryProta.content.map((row: any, idx: number) => {
+                    const sem = normalizeSemesterValue(row.semester);
+                    const kbc = kbcEntries[idx];
+                    const topikMateri = (kbc?.topikMateri) || (row.topikMateri && row.topikMateri !== `Materi ${subject}` ? row.topikMateri : `Materi ${subject}`);
+                    return {
+                        topikMateri,
+                        tp: String(row.tp || '').trim(),
+                        kodeTp: String(row.kodeTp || `${grade}.${sem === 'Ganjil' ? '1' : '2'}.${idx + 1}`),
+                        atpSequence: idx + 1,
+                        semester: sem,
+                        alokasiWaktu: String(row.alokasiWaktu || '2 JP'),
+                        integrasiPancaCinta: (kbc?.integrasiPancaCinta) || (row.integrasiPancaCinta && row.integrasiPancaCinta !== '-' ? row.integrasiPancaCinta : '-'),
+                        aktivitasCinta: (kbc?.aktivitasCinta) || (row.aktivitasCinta && row.aktivitasCinta !== '-' ? row.aktivitasCinta : '-'),
+                    };
+                }).filter((r: any) => r.tp);
+            } else if (kbcEntries.length > 0) {
+                // Reconstruct full ATP directly from embedded kbcPancaCintaFromATP + RPM learningObjectives!
+                const splitIndex = Math.ceil(kbcEntries.length / 2);
+                const usedCounts = new Map<number, number>();
+                let ganjilSeq = 0;
+                let genapSeq = 0;
+
+                builtAtpRows = kbcEntries.map((entry, idx) => {
+                    const matchIdx = rpmTopicQueues.findIndex(q => topicsRoughlyMatch(q.topic, entry.topikMateri));
+                    let tpText = '';
+                    let sem: 'Ganjil' | 'Genap' = idx < splitIndex ? 'Ganjil' : 'Genap';
+
+                    if (matchIdx >= 0) {
+                        const queue = rpmTopicQueues[matchIdx];
+                        sem = queue.semester;
+                        const used = usedCounts.get(matchIdx) || 0;
+                        if (used < queue.tps.length) {
+                            tpText = queue.tps[used];
+                            usedCounts.set(matchIdx, used + 1);
+                        }
+                    }
+                    if (!tpText) {
+                        tpText = deriveTpFromKbcEntry(entry);
+                    }
+
+                    const semSeq = sem === 'Ganjil' ? ++ganjilSeq : ++genapSeq;
+                    return {
+                        topikMateri: entry.topikMateri,
+                        tp: tpText,
+                        kodeTp: `${grade}.${sem === 'Ganjil' ? '1' : '2'}.${semSeq}`,
+                        atpSequence: idx + 1,
+                        semester: sem,
+                        alokasiWaktu: '2 JP',
+                        integrasiPancaCinta: entry.integrasiPancaCinta,
+                        aktivitasCinta: entry.aktivitasCinta,
+                    };
+                });
+
+                // Also enrich auto-recovered TP's tpGroups with all topics recovered from KBC so Detail TP is complete!
+                if (String(tpDoc.cpSourceVersion || '').includes('Pemulihan')) {
+                    const existingGroups = Array.isArray(tpDoc.tpGroups) ? tpDoc.tpGroups : [];
+                    const existingTopicSet = new Set<string>(
+                        existingGroups.map((g: any) => String(g.materi || '').toLowerCase().trim())
+                    );
+                    const extraGroupsMap = new Map<string, { semester: 'Ganjil' | 'Genap'; materi: string; tps: string[] }>();
+                    for (const row of builtAtpRows) {
+                        const key = String(row.topikMateri || '').toLowerCase().trim();
+                        const alreadyCovered = Array.from(existingTopicSet).some(ex => topicsRoughlyMatch(ex, key));
+                        if (!alreadyCovered) {
+                            if (!extraGroupsMap.has(key)) {
+                                extraGroupsMap.set(key, { semester: row.semester, materi: row.topikMateri, tps: [] });
+                            }
+                            const g = extraGroupsMap.get(key)!;
+                            if (!g.tps.includes(row.tp)) g.tps.push(row.tp);
+                        }
+                    }
+                    if (extraGroupsMap.size > 0) {
+                        const mergedGroups = [
+                            ...existingGroups,
+                            ...Array.from(extraGroupsMap.values()).map(g => ({
+                                semester: g.semester,
+                                materi: g.materi,
+                                subMateriGroups: [{ subMateri: g.materi, tps: g.tps }]
+                            }))
+                        ];
+                        recordsToWrite.push({
+                            collectionName: 'tps',
+                            payload: {
+                                ...tpDoc,
+                                id: tpId,
+                                tpGroups: mergedGroups,
+                                updatedAt: Date.now(),
+                            }
+                        });
+                    }
+                }
+            } else {
+                // Fallback: construct ATP rows from tpDoc.tpGroups
+                const groups = Array.isArray(tpDoc.tpGroups) ? tpDoc.tpGroups : [];
+                let seq = 0;
+                let ganjilSeq = 0;
+                let genapSeq = 0;
+                for (const g of groups) {
+                    const sem = normalizeSemesterValue(g.semester);
+                    const subGroups = Array.isArray(g.subMateriGroups) ? g.subMateriGroups : [];
+                    for (const sm of subGroups) {
+                        const tpsList = Array.isArray(sm.tps) ? sm.tps : [];
+                        for (const tpText of tpsList) {
+                            if (!tpText || !String(tpText).trim()) continue;
+                            seq++;
+                            const semSeq = sem === 'Ganjil' ? ++ganjilSeq : ++genapSeq;
+                            builtAtpRows.push({
+                                topikMateri: String(g.materi || sm.subMateri || `Materi ${subject}`).trim(),
+                                tp: String(tpText).trim(),
+                                kodeTp: `${grade}.${sem === 'Ganjil' ? '1' : '2'}.${semSeq}`,
+                                atpSequence: seq,
+                                semester: sem,
+                                alokasiWaktu: '2 JP',
+                                integrasiPancaCinta: '-',
+                                aktivitasCinta: '-',
+                            });
+                        }
+                    }
+                }
+            }
+
+            if (builtAtpRows.length > 0) {
+                const atpId = `rec_atp_${tpId}`;
+                recordsToWrite.push({
+                    collectionName: 'atps',
+                    payload: {
+                        id: atpId,
+                        userId,
+                        tpId,
+                        subject,
+                        jamPertemuan: Number(tpProtas[0]?.jamPertemuan) || 2,
+                        content: builtAtpRows,
+                        creatorName,
+                        creatorNip,
+                        creatorEmail,
+                        createdAt,
+                    } as any
+                });
+                addPeriodKeys(createdAt);
+                missingAtpCount += 1;
+                ensureSubjectStat(subject).missingAtpCount += 1;
+            }
+        } else {
+            const existingAtp = existingAtpByTpId.get(tpId)?.[0];
+            if (existingAtp && Array.isArray(existingAtp.content)) {
+                builtAtpRows = existingAtp.content;
+            }
+        }
+
+        // Reconstruct PROTA if still missing and we have ATP rows + RPMs
+        if (!hasProta && builtAtpRows.length > 0 && tpRpms.length > 0) {
+            const protaId = `rec_prota_${tpId}`;
+            const protaRows = builtAtpRows.map((row: any, idx: number) => ({
+                no: idx + 1,
+                semester: normalizeSemesterValue(row.semester),
+                kodeTp: String(row.kodeTp || ''),
+                topikMateri: String(row.topikMateri || `Materi ${subject}`),
+                tp: String(row.tp || ''),
+                integrasiPancaCinta: String(row.integrasiPancaCinta || '-'),
+                aktivitasCinta: String(row.aktivitasCinta || '-'),
+                alokasiWaktu: String(row.alokasiWaktu || '2 JP'),
+            }));
+
+            recordsToWrite.push({
+                collectionName: 'protas',
+                payload: {
+                    id: protaId,
+                    userId,
+                    tpId,
+                    subject,
+                    jamPertemuan: 2,
+                    content: protaRows,
+                    creatorName,
+                    creatorNip,
+                    createdAt,
+                } as any
+            });
+            addPeriodKeys(createdAt);
+            missingProtaCount += 1;
+            ensureSubjectStat(subject).missingProtaCount += 1;
+        }
     }
 
     const bySubject = Array.from(subjectStats.values()).sort(
         (a, b) =>
-            (b.orphanRpmCount + b.orphanProsemCount + b.orphanAtpCount + b.orphanProtaCount) -
-            (a.orphanRpmCount + a.orphanProsemCount + a.orphanAtpCount + a.orphanProtaCount)
+            (b.missingTpCount + b.missingAtpCount + b.missingProtaCount + b.orphanRpmCount + b.orphanProsemCount) -
+            (a.missingTpCount + a.missingAtpCount + a.missingProtaCount + a.orphanRpmCount + a.orphanProsemCount)
     );
+
+    const totalRecoverableItems =
+        missingTpCount + missingAtpCount + missingProtaCount;
 
     const summary: OrphanRecoverySummary = {
         missingTpCount,
+        missingAtpCount,
         missingProtaCount,
         orphanRpmCount,
         orphanAtpCount,
         orphanProtaCount,
         orphanProsemCount,
-        totalOrphanDocs: orphanRpmCount + orphanAtpCount + orphanProtaCount + orphanProsemCount,
+        totalOrphanDocs: orphanRpmCount + orphanAtpCount + orphanProtaCount + orphanProsemCount + (totalRecoverableItems > 0 && orphanRpmCount + orphanAtpCount + orphanProtaCount + orphanProsemCount === 0 ? totalRecoverableItems : 0),
         bySubject,
     };
 
@@ -2528,6 +2851,7 @@ export const scanOrphanedData = async (): Promise<OrphanRecoverySummary> => {
         console.warn("Gagal memindai data yatim:", error);
         return {
             missingTpCount: 0,
+            missingAtpCount: 0,
             missingProtaCount: 0,
             orphanRpmCount: 0,
             orphanAtpCount: 0,
@@ -2543,7 +2867,7 @@ export const recoverOrphanedData = async (
     onProgress?: ProgressCallback
 ): Promise<OrphanRecoveryResult> => {
     if (onProgress) {
-        onProgress(0, 100, 'Memindai perangkat ajar yang kehilangan induk TP/PROTA...');
+        onProgress(0, 100, 'Memindai perangkat ajar yang kehilangan induk TP, ATP, atau PROTA...');
     }
     const plan = await buildOrphanRecoveryPlan();
 
@@ -2551,6 +2875,7 @@ export const recoverOrphanedData = async (
         return {
             success: true,
             recoveredTpCount: 0,
+            recoveredAtpCount: 0,
             recoveredProtaCount: 0,
             linkedRpmCount: 0,
             linkedAtpCount: 0,
@@ -2566,6 +2891,7 @@ export const recoverOrphanedData = async (
     return {
         success: writeResult.success,
         recoveredTpCount: writeResult.breakdown['tps'] || 0,
+        recoveredAtpCount: writeResult.breakdown['atps'] || 0,
         recoveredProtaCount: writeResult.breakdown['protas'] || 0,
         linkedRpmCount: plan.summary.orphanRpmCount,
         linkedAtpCount: plan.summary.orphanAtpCount,
